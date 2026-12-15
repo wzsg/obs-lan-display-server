@@ -1,0 +1,55 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "OBS LAN Display",
+  "version": "1.2.0",
+  "identifier": "com.wzsg.obslandisplay.server",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "OBS 局域网低延迟副屏服务端",
+        "width": 920,
+        "height": 640,
+        "minWidth": 780,
+        "minHeight": 540,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "createUpdaterArtifacts": true,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFBNDBCNzNENUQ1NTQ4MjUKUldRbFNGVmRQYmRBcWplT0FZaU9QRU8rVlBqcXRlMGpuVjh4ckFmSG5tbys3aXRYK0JRaTRJZHgK",
+      "endpoints": [
+        "https://github.com/wzsg/obs-lan-display-server/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

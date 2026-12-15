@@ -1,0 +1,14 @@
+{
+  "name": "obs-lan-display-server",
+  "version": "1.2.0",
+  "private": true,
+  "description": "OBS LAN Ultra-Low-Latency Streaming Desktop App (Tauri 2 + Rust WebRTC + mDNS)",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OBS 局域网低延迟副屏服务端</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo-box">
+          <svg viewBox="0 0 32 32" width="22" height="22" fill="none">
+            <circle cx="16" cy="16" r="12" stroke="#38BDF8" stroke-width="2.5" opacity="0.9"/>
+            <path d="M16 9a7 7 0 1 1-4.95 2.05" stroke="#38BDF8" stroke-width="2.3" stroke-linecap="round"/>
+            <circle cx="16" cy="16" r="3.6" fill="#22C55E"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title-row">
+            <h1>OBS 局域网低延迟副屏</h1>
+            <span id="versionBadge" class="badge-muted">v1.2.0</span>
+          </div>
+          <p id="serverSubtitle" class="subtitle">正在初始化流媒体与 mDNS 广播服务...</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="servicePill" class="status-pill waiting">
+          <span class="pulse-dot"></span>
+          <span id="servicePillText">待机就绪</span>
+        </div>
+        <button id="checkUpdateBtn" class="btn btn-ghost" title="立即检查 GitHub 新版本">检查更新</button>
+        <button id="hideTrayBtn" class="btn btn-secondary" title="最小化隐藏到右下角系统托盘">隐藏到托盘</button>
+      </div>
+    </header>
+
+    <!-- Silent Update Banner (Hidden unless downloading or ready) -->
+    <div id="updateBanner" class="update-banner hidden">
+      <div class="update-banner-left">
+        <span class="update-tag">自动更新</span>
+        <span id="updateBannerText">新版本已在后台下载完成并校验通过</span>
+      </div>
+      <button id="applyUpdateBtn" class="btn btn-success">立即安装并重启</button>
+    </div>
+
+    <!-- Error Banner if Port 8080 Conflict -->
+    <div id="errorBanner" class="error-banner hidden"></div>
+
+    <!-- Main Content Grid -->
+    <main class="grid">
+      <!-- Left Column: Setup & System Preferences -->
+      <section class="col">
+        <div class="card">
+          <div class="card-header">
+            <h2>OBS Studio 推流接入</h2>
+            <span class="chip">WHIP 零延迟直通</span>
+          </div>
+          <label class="field-label">OBS 服务器地址（设置 → 直播 → 服务选 WHIP）</label>
+          <div class="copy-box">
+            <code id="whipUrlText">http://127.0.0.1:8080/whip</code>
+            <button id="copyWhipBtn" class="btn btn-primary btn-sm">复制地址</button>
+          </div>
+          <ul class="tips-list">
+            <li><strong>Bearer 令牌</strong>保持留空，直接点击 OBS“开始直播”即可推送。</li>
+            <li>OBS 输出设置建议：<strong>关键帧间隔 1s</strong>，<strong>最大 B 帧设为 0</strong>（消除解码排队延迟）。</li>
+            <li>OBS 随时停止并重新开播，已连接的手机无需重连即可无缝续播。</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>局域网发现与系统选项</h2>
+            <span id="mdnsBadge" class="chip chip-ok">mDNS 广播在线</span>
+          </div>
+
+          <div class="lan-section">
+            <div class="field-label">本机局域网地址（手机打开 App 自动发现，免输 IP）</div>
+            <div id="lanIpList" class="ip-chips">
+              <span class="ip-chip">检测中...</span>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">开机自动启动</div>
+              <div class="toggle-desc">登录系统后自动启动流媒体与 mDNS 服务</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="autostartToggle" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">关闭窗口时最小化到系统托盘</div>
+              <div class="toggle-desc">点击右上角 × 时保持后台推流不断线</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="closeToTrayToggle" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="card-footer-actions">
+            <button id="openWebBtn" class="btn btn-ghost btn-sm">浏览器打开预览页</button>
+            <button id="quitAppBtn" class="btn btn-danger-ghost btn-sm">彻底退出服务</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: Telemetry, Live Preview & Connected Devices -->
+      <section class="col">
+        <div class="card">
+          <div class="card-header">
+            <h2>实时传输监控</h2>
+            <button id="togglePreviewBtn" class="btn btn-ghost btn-sm">开启本地预览</button>
+          </div>
+
+          <div class="metrics-row">
+            <div class="metric-box">
+              <span class="metric-label">OBS 推流状态</span>
+              <span id="metricStreamState" class="metric-value">待机中</span>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">实时视频码率</span>
+              <span id="metricBitrate" class="metric-value">0.00 Mbps</span>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">在线观看端</span>
+              <span id="metricViewers" class="metric-value">0 台</span>
+            </div>
+          </div>
+
+          <div id="previewContainer" class="preview-box collapsed">
+            <video id="previewVideo" autoplay playsinline muted></video>
+            <div id="previewPlaceholder" class="preview-placeholder">
+              本地画面预览已关闭（点击右上角“开启本地预览”可实时监看）
+            </div>
+          </div>
+        </div>
+
+        <div class="card flex-fill">
+          <div class="card-header">
+            <h2>已连接设备</h2>
+            <span id="packetsCounter" class="meta-text">累计转发 0 包</span>
+          </div>
+          <div id="viewersList" class="viewers-list">
+            <div class="empty-viewers">
+              暂无设备连接 · 在同一 Wi-Fi 下打开手机 <strong>OBS 副屏</strong> App 将自动发现并连接
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast">已复制到剪贴板</div>
+  <script src="app.js"></script>
+</body>
+</html>

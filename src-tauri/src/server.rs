@@ -1,5 +1,3 @@
-mod updater;
-
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -7,13 +5,13 @@ use std::{
         atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use axum::{
     body::Bytes,
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, State},
     http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
@@ -21,10 +19,7 @@ use axum::{
 };
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use serde::Serialize;
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    sync::{watch, Mutex, Notify, RwLock},
-};
+use tokio::sync::{watch, Mutex, RwLock};
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -53,23 +48,25 @@ use webrtc::{
     },
 };
 
-const MDNS_SERVICE_TYPE: &str = "_obsdisplay._tcp.local.";
-const DEFAULT_PORT: u16 = 8080;
+use crate::updater::{AppUpdater, UpdateStatus, CURRENT_VERSION, PROTOCOL_VERSION};
+
+pub const MDNS_SERVICE_TYPE: &str = "_obsdisplay._tcp.local.";
+pub const DEFAULT_PORT: u16 = 8080;
 
 struct WhipSession {
     id: String,
     pc: Arc<RTCPeerConnection>,
-    video_ssrc: AtomicU64, // 0 if not yet known, else u32 stored in u64
+    video_ssrc: AtomicU64,
 }
 
-struct RtpContinuity {
+pub struct RtpContinuity {
     initialized: AtomicBool,
     last_out_seq: AtomicU16,
     last_out_ts: AtomicU32,
 }
 
 impl RtpContinuity {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             initialized: AtomicBool::new(false),
             last_out_seq: AtomicU16::new(0),
@@ -77,7 +74,12 @@ impl RtpContinuity {
         }
     }
 
-    fn compute_session_offsets(&self, first_seq: u16, first_ts: u32, ts_step: u32) -> (u16, u32) {
+    pub fn compute_session_offsets(
+        &self,
+        first_seq: u16,
+        first_ts: u32,
+        ts_step: u32,
+    ) -> (u16, u32) {
         if !self.initialized.swap(true, Ordering::SeqCst) {
             self.last_out_seq.store(first_seq, Ordering::Relaxed);
             self.last_out_ts.store(first_ts, Ordering::Relaxed);
@@ -95,46 +97,66 @@ impl RtpContinuity {
         }
     }
 
-    fn record_out(&self, out_seq: u16, out_ts: u32) {
+    pub fn record_out(&self, out_seq: u16, out_ts: u32) {
         self.last_out_seq.store(out_seq, Ordering::Relaxed);
         self.last_out_ts.store(out_ts, Ordering::Relaxed);
     }
 }
 
-struct AppState {
-    server_name: String,
-    port: u16,
-    lan_ips: Vec<Ipv4Addr>,
+pub struct ViewerRecord {
+    pub id: String,
+    pub remote_ip: String,
+    pub connected_at: Instant,
+    pub pc: Arc<RTCPeerConnection>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ViewerSummary {
+    pub id: String,
+    pub remote_ip: String,
+    pub connected_secs: u64,
+}
+
+pub struct StreamingState {
+    pub server_name: String,
+    pub port: u16,
+    pub lan_ips: Vec<Ipv4Addr>,
+    pub mdns_active: bool,
     webrtc_api: API,
     video_track: Arc<TrackLocalStaticRTP>,
     audio_track: Arc<TrackLocalStaticRTP>,
     video_continuity: RtpContinuity,
     audio_continuity: RtpContinuity,
     active_whip: RwLock<Option<Arc<WhipSession>>>,
-    viewers: Mutex<HashMap<String, Arc<RTCPeerConnection>>>,
-    stream_active: AtomicBool,
-    video_packets: AtomicU64,
-    audio_packets: AtomicU64,
-    stream_epoch: AtomicU64,
+    viewers: Mutex<HashMap<String, ViewerRecord>>,
+    pub stream_active: AtomicBool,
+    pub video_packets: AtomicU64,
+    pub video_bytes: AtomicU64,
+    pub video_bitrate_kbps: AtomicU64,
+    pub audio_packets: AtomicU64,
+    pub stream_epoch: AtomicU64,
     pli_tx: watch::Sender<u64>,
-    updater: Arc<updater::Updater>,
+    pub updater: Arc<AppUpdater>,
 }
 
 #[derive(Serialize)]
-struct ServerInfoResponse {
-    server_name: String,
-    version: &'static str,
-    protocol_version: u32,
-    port: u16,
-    lan_ips: Vec<String>,
-    whip_endpoint: String,
-    whep_endpoint: String,
-    stream_active: bool,
-    stream_epoch: u64,
-    viewer_count: usize,
-    video_packets: u64,
-    audio_packets: u64,
-    update_ready_version: Option<String>,
+pub struct ServerInfoResponse {
+    pub server_name: String,
+    pub version: &'static str,
+    pub protocol_version: u32,
+    pub port: u16,
+    pub lan_ips: Vec<String>,
+    pub mdns_active: bool,
+    pub whip_endpoint: String,
+    pub whep_endpoint: String,
+    pub stream_active: bool,
+    pub stream_epoch: u64,
+    pub viewer_count: usize,
+    pub viewers: Vec<ViewerSummary>,
+    pub video_packets: u64,
+    pub video_bitrate_kbps: u64,
+    pub audio_packets: u64,
+    pub update_ready_version: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -142,7 +164,7 @@ struct UpdateStatusResponse {
     current_version: &'static str,
     protocol_version: u32,
     #[serde(flatten)]
-    status: updater::UpdateStatus,
+    status: UpdateStatus,
 }
 
 #[derive(Serialize)]
@@ -152,28 +174,45 @@ struct UpdateActionResponse {
     restarting_to: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "obs_lan_server=info".into()),
-        )
-        .init();
+impl StreamingState {
+    pub async fn snapshot(&self) -> ServerInfoResponse {
+        let viewers_guard = self.viewers.lock().await;
+        let now = Instant::now();
+        let mut viewers: Vec<ViewerSummary> = viewers_guard
+            .values()
+            .map(|v| ViewerSummary {
+                id: v.id.chars().take(8).collect(),
+                remote_ip: v.remote_ip.clone(),
+                connected_secs: now.duration_since(v.connected_at).as_secs(),
+            })
+            .collect();
+        viewers.sort_by_key(|v| v.connected_secs);
 
-    // Capture current executable path & CLI args BEFORE any self_replace occurs
-    let launch_exe = std::env::current_exe().ok();
-    let launch_args: Vec<String> = std::env::args().skip(1).collect();
+        ServerInfoResponse {
+            server_name: self.server_name.clone(),
+            version: CURRENT_VERSION,
+            protocol_version: PROTOCOL_VERSION,
+            port: self.port,
+            lan_ips: self.lan_ips.iter().map(|ip| ip.to_string()).collect(),
+            mdns_active: self.mdns_active,
+            whip_endpoint: "/whip".to_string(),
+            whep_endpoint: "/whep".to_string(),
+            stream_active: self.stream_active.load(Ordering::Relaxed),
+            stream_epoch: self.stream_epoch.load(Ordering::Relaxed),
+            viewer_count: viewers.len(),
+            viewers,
+            video_packets: self.video_packets.load(Ordering::Relaxed),
+            video_bitrate_kbps: self.video_bitrate_kbps.load(Ordering::Relaxed),
+            audio_packets: self.audio_packets.load(Ordering::Relaxed),
+            update_ready_version: self.updater.ready_version().await,
+        }
+    }
+}
 
-    let restart_notify = Arc::new(Notify::new());
-    let updater = updater::Updater::new(restart_notify.clone())?;
-    updater.spawn_background_loop();
-
-    let port: u16 = std::env::var("OBS_SERVER_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_PORT);
-
+pub async fn start_streaming_server(
+    port: u16,
+    updater: Arc<AppUpdater>,
+) -> Result<(Arc<StreamingState>, Option<ServiceDaemon>)> {
     let host_label = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "OBS-Desktop".to_string());
@@ -214,12 +253,16 @@ async fn main() -> Result<()> {
         "obs-lan-stream".to_owned(),
     ));
 
+    let mdns_guard = start_mdns_advertisement(&host_label, port, &lan_ips);
+    let mdns_active = mdns_guard.is_some();
+
     let (pli_tx, _) = watch::channel(0u64);
 
-    let state = Arc::new(AppState {
-        server_name: host_label.clone(),
+    let state = Arc::new(StreamingState {
+        server_name: host_label,
         port,
-        lan_ips: lan_ips.clone(),
+        lan_ips,
+        mdns_active,
         webrtc_api,
         video_track,
         audio_track,
@@ -229,31 +272,31 @@ async fn main() -> Result<()> {
         viewers: Mutex::new(HashMap::new()),
         stream_active: AtomicBool::new(false),
         video_packets: AtomicU64::new(0),
+        video_bytes: AtomicU64::new(0),
+        video_bitrate_kbps: AtomicU64::new(0),
         audio_packets: AtomicU64::new(0),
         stream_epoch: AtomicU64::new(0),
         pli_tx,
-        updater: updater.clone(),
+        updater,
     });
 
-    // Allow pressing 'u' + Enter in terminal to apply a staged silent update & restart
+    // Spawn 1-second bitrate meter task
     {
-        let updater_stdin = updater.clone();
+        let meter_state = Arc::clone(&state);
         tokio::spawn(async move {
-            let mut lines = BufReader::new(tokio::io::stdin()).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let cmd = line.trim().to_lowercase();
-                if cmd == "u" || cmd == "update" {
-                    match updater_stdin.apply_and_schedule_restart().await {
-                        Ok(ver) => println!("正在重启并升级到 v{} ...", ver),
-                        Err(e) => println!("无法执行更新: {}", e),
-                    }
-                }
+            let mut prev_bytes = meter_state.video_bytes.load(Ordering::Relaxed);
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let curr_bytes = meter_state.video_bytes.load(Ordering::Relaxed);
+                let delta_bytes = curr_bytes.saturating_sub(prev_bytes);
+                prev_bytes = curr_bytes;
+                let kbps = (delta_bytes * 8) / 1000;
+                meter_state
+                    .video_bitrate_kbps
+                    .store(kbps, Ordering::Relaxed);
             }
         });
     }
-
-    // Start mDNS broadcaster so mobile Flutter app discovers this desktop automatically
-    let mdns_guard = start_mdns_advertisement(&host_label, port, &lan_ips);
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -272,55 +315,25 @@ async fn main() -> Result<()> {
         .route("/whep", post(handle_whep))
         .route("/whep/:id", delete(delete_whep))
         .layer(cors)
-        .with_state(state);
+        .with_state(Arc::clone(&state));
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    println!("==========================================================");
-    println!(
-        "  OBS LAN Ultra-Low-Latency Streaming Server v{}",
-        updater::CURRENT_VERSION
-    );
-    println!("==========================================================");
-    println!("  Server Name   : {}", host_label);
-    println!("  OBS WHIP URL  : http://127.0.0.1:{}/whip", port);
-    for ip in &lan_ips {
-        println!("  LAN WHEP URL  : http://{}:{}/whep", ip, port);
-        println!("  Web Preview   : http://{}:{}/", ip, port);
-    }
-    println!(
-        "  mDNS Service  : {} (auto-discovery active)",
-        MDNS_SERVICE_TYPE
-    );
-    println!("==========================================================");
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("端口 {} 绑定失败，请检查是否已被占用", port))?;
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let should_restart = tokio::select! {
-        res = axum::serve(listener, app) => {
-            res?;
-            false
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        {
+            error!("HTTP/WebRTC server exited with error: {}", e);
         }
-        _ = restart_notify.notified() => {
-            // Brief pause so HTTP 200 response of POST /api/update/apply flushes cleanly
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            true
-        }
-    };
+    });
 
-    if let Some(mdns) = mdns_guard {
-        let _ = mdns.shutdown();
-    }
-
-    if should_restart {
-        if let Some(exe) = launch_exe {
-            info!("Spawning updated executable: {:?}", exe);
-            std::process::Command::new(exe)
-                .args(&launch_args)
-                .spawn()
-                .context("Failed to spawn updated binary")?;
-        }
-    }
-
-    Ok(())
+    Ok((state, mdns_guard))
 }
 
 fn build_webrtc_api() -> Result<API> {
@@ -331,15 +344,13 @@ fn build_webrtc_api() -> Result<API> {
     registry = register_default_interceptors(registry, &mut media_engine)?;
 
     let mut setting_engine = SettingEngine::default();
-    // Enable loopback candidate so local preview AND Android Emulator (10.0.2.2 -> 127.0.0.1) work seamlessly
     setting_engine.set_include_loopback_candidate(true);
 
-    let api = APIBuilder::new()
+    Ok(APIBuilder::new()
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
         .with_setting_engine(setting_engine)
-        .build();
-    Ok(api)
+        .build())
 }
 
 fn detect_lan_ipv4s() -> Vec<Ipv4Addr> {
@@ -353,7 +364,6 @@ fn detect_lan_ipv4s() -> Vec<Ipv4Addr> {
                     continue;
                 }
                 let lower = name.to_lowercase();
-                // Deprioritize WSL / Hyper-V / Docker virtual NICs
                 let is_virtual = lower.contains("vethernet")
                     || lower.contains("wsl")
                     || lower.contains("docker")
@@ -455,36 +465,22 @@ fn start_mdns_advertisement(
     Some(mdns)
 }
 
-async fn get_info(State(state): State<Arc<AppState>>) -> Json<ServerInfoResponse> {
-    let viewer_count = state.viewers.lock().await.len();
-    let update_ready_version = state.updater.ready_version().await;
-    Json(ServerInfoResponse {
-        server_name: state.server_name.clone(),
-        version: updater::CURRENT_VERSION,
-        protocol_version: updater::PROTOCOL_VERSION,
-        port: state.port,
-        lan_ips: state.lan_ips.iter().map(|ip| ip.to_string()).collect(),
-        whip_endpoint: "/whip".to_string(),
-        whep_endpoint: "/whep".to_string(),
-        stream_active: state.stream_active.load(Ordering::Relaxed),
-        stream_epoch: state.stream_epoch.load(Ordering::Relaxed),
-        viewer_count,
-        video_packets: state.video_packets.load(Ordering::Relaxed),
-        audio_packets: state.audio_packets.load(Ordering::Relaxed),
-        update_ready_version,
-    })
+async fn get_info(State(state): State<Arc<StreamingState>>) -> Json<ServerInfoResponse> {
+    Json(state.snapshot().await)
 }
 
-async fn get_update_status(State(state): State<Arc<AppState>>) -> Json<UpdateStatusResponse> {
+async fn get_update_status(State(state): State<Arc<StreamingState>>) -> Json<UpdateStatusResponse> {
     Json(UpdateStatusResponse {
-        current_version: updater::CURRENT_VERSION,
-        protocol_version: updater::PROTOCOL_VERSION,
+        current_version: CURRENT_VERSION,
+        protocol_version: PROTOCOL_VERSION,
         status: state.updater.status().await,
     })
 }
 
-async fn trigger_update_check(State(state): State<Arc<AppState>>) -> Json<UpdateActionResponse> {
-    let updater = state.updater.clone();
+async fn trigger_update_check(
+    State(state): State<Arc<StreamingState>>,
+) -> Json<UpdateActionResponse> {
+    let updater = Arc::clone(&state.updater);
     tokio::spawn(async move {
         let _ = updater.check_and_stage().await;
     });
@@ -496,14 +492,14 @@ async fn trigger_update_check(State(state): State<Arc<AppState>>) -> Json<Update
 }
 
 async fn apply_update(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<StreamingState>>,
 ) -> (StatusCode, Json<UpdateActionResponse>) {
-    match state.updater.apply_and_schedule_restart().await {
+    match state.updater.apply_staged_update().await {
         Ok(ver) => (
             StatusCode::OK,
             Json(UpdateActionResponse {
                 ok: true,
-                message: format!("正在重启并升级到 v{}", ver),
+                message: format!("正在安装并重启升级至 v{}", ver),
                 restarting_to: Some(ver),
             }),
         ),
@@ -518,7 +514,7 @@ async fn apply_update(
     }
 }
 
-async fn request_keyframe(state: &AppState) {
+async fn request_keyframe(state: &StreamingState) {
     let next = state.pli_tx.borrow().wrapping_add(1);
     let _ = state.pli_tx.send(next);
 
@@ -536,15 +532,13 @@ async fn request_keyframe(state: &AppState) {
     }
 }
 
-/// OBS WHIP ingestion endpoint (`POST /whip` with `application/sdp`)
 async fn handle_whip(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<StreamingState>>,
     body: Bytes,
 ) -> Result<Response, (StatusCode, String)> {
     let offer_sdp = String::from_utf8(body.to_vec())
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid UTF-8 SDP: {}", e)))?;
 
-    // Close any previous OBS WHIP session cleanly
     if let Some(prev) = state.active_whip.write().await.take() {
         info!("Closing previous WHIP session {}", prev.id);
         let _ = prev.pc.close().await;
@@ -568,7 +562,6 @@ async fn handle_whip(
         video_ssrc: AtomicU64::new(0),
     });
 
-    // Monitor WHIP connection state
     {
         let state_clone = state.clone();
         let sid = session_id.clone();
@@ -602,7 +595,6 @@ async fn handle_whip(
         }));
     }
 
-    // Forward incoming RTP packets directly to all connected WHEP mobile viewers (zero transcode)
     {
         let state_clone = state.clone();
         let whip_ref = whip_session.clone();
@@ -623,11 +615,9 @@ async fn handle_whip(
                         whip_inner.video_ssrc.store(ssrc as u64, Ordering::Relaxed);
                         state_inner.stream_active.store(true, Ordering::Relaxed);
 
-                        // Spawn periodic / on-demand PLI helper for instant keyframe when viewers join
                         let pc_pli = whip_inner.pc.clone();
                         let mut pli_rx = state_inner.pli_tx.subscribe();
                         tokio::spawn(async move {
-                            // Request an immediate keyframe on stream start
                             let _ = pc_pli
                                 .write_rtcp(&[Box::new(PictureLossIndication {
                                     sender_ssrc: 0,
@@ -644,7 +634,6 @@ async fn handle_whip(
                             }
                         });
 
-                        // Tight zero-copy RTP forwarding loop with monotonic sequence/timestamp continuity
                         let out_track = state_inner.video_track.clone();
                         tokio::spawn(async move {
                             let mut offsets: Option<(u16, u32)> = None;
@@ -666,6 +655,9 @@ async fn handle_whip(
                                 );
 
                                 state_inner.video_packets.fetch_add(1, Ordering::Relaxed);
+                                state_inner
+                                    .video_bytes
+                                    .fetch_add(rtp_pkt.payload.len() as u64, Ordering::Relaxed);
                                 if let Err(e) = out_track.write_rtp(&rtp_pkt).await {
                                     error!("Error writing video RTP: {}", e);
                                     break;
@@ -751,7 +743,10 @@ async fn handle_whip(
         .into_response())
 }
 
-async fn delete_whip(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> StatusCode {
+async fn delete_whip(
+    State(state): State<Arc<StreamingState>>,
+    Path(id): Path<String>,
+) -> StatusCode {
     let mut guard = state.active_whip.write().await;
     if guard.as_ref().map(|w| w.id == id).unwrap_or(false) {
         if let Some(whip) = guard.take() {
@@ -765,9 +760,9 @@ async fn delete_whip(State(state): State<Arc<AppState>>, Path(id): Path<String>)
     }
 }
 
-/// Mobile App / Viewer WHEP playback endpoint (`POST /whep` with `application/sdp`)
 async fn handle_whep(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<StreamingState>>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, (StatusCode, String)> {
@@ -793,13 +788,11 @@ async fn handle_whep(
 
     let viewer_id = Uuid::new_v4().to_string();
 
-    // Add video track (and audio track only if client offered audio m-line)
     let video_sender = pc
         .add_track(Arc::clone(&state.video_track) as Arc<dyn TrackLocal + Send + Sync>)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    // Listen to incoming RTCP from mobile viewer (e.g. PLI requests on packet loss) and forward to OBS
     {
         let state_rtcp = state.clone();
         tokio::spawn(async move {
@@ -830,7 +823,6 @@ async fn handle_whep(
         });
     }
 
-    // Track viewer lifecycle & trigger instant keyframe burst once ICE connects
     {
         let state_clone = state.clone();
         let vid = viewer_id.clone();
@@ -841,7 +833,6 @@ async fn handle_whep(
                 info!("Mobile viewer [{}] ICE state: {}", vid_inner, ice_state);
                 match ice_state {
                     RTCIceConnectionState::Connected => {
-                        // Burst PLI requests so viewer gets an IDR keyframe immediately (<50ms)
                         request_keyframe(&state_inner).await;
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -852,7 +843,7 @@ async fn handle_whep(
                     }
                     RTCIceConnectionState::Failed | RTCIceConnectionState::Closed => {
                         if let Some(removed) = state_inner.viewers.lock().await.remove(&vid_inner) {
-                            let _ = removed.close().await;
+                            let _ = removed.pc.close().await;
                         }
                     }
                     _ => {}
@@ -871,9 +862,8 @@ async fn handle_whep(
         )
     })?;
 
-    // Ensure all transceivers sending to viewer are marked SendOnly
     for t in pc.get_transceivers().await {
-        t.set_direction(RTCRtpTransceiverDirection::Sendonly).await;
+        let _ = t.set_direction(RTCRtpTransceiverDirection::Sendonly).await;
     }
 
     let mut gather_complete = pc.gathering_complete_promise().await;
@@ -896,16 +886,26 @@ async fn handle_whep(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let mut answer_sdp = local_desc.sdp;
-
-    // Android Emulator bridge support: if client reached us via 10.0.2.2, expose 10.0.2.2 UDP candidates mapped from 127.0.0.1
     if host_header.starts_with("10.0.2.2") {
         answer_sdp = inject_android_emulator_candidates(&answer_sdp);
     }
 
-    state.viewers.lock().await.insert(viewer_id.clone(), pc);
-    info!(
-        "Viewer [{}] connected via WHEP (Host: {})",
-        viewer_id, host_header
+    let remote_label = if remote_addr.ip().is_loopback() && host_header.starts_with("10.0.2.2") {
+        "Android 模拟器 (10.0.2.2)".to_string()
+    } else if remote_addr.ip().is_loopback() {
+        "本机预览 (127.0.0.1)".to_string()
+    } else {
+        remote_addr.ip().to_string()
+    };
+
+    state.viewers.lock().await.insert(
+        viewer_id.clone(),
+        ViewerRecord {
+            id: viewer_id.clone(),
+            remote_ip: remote_label,
+            connected_at: Instant::now(),
+            pc,
+        },
     );
 
     let location = format!("/whep/{}", viewer_id);
@@ -920,9 +920,7 @@ async fn handle_whep(
         .into_response())
 }
 
-/// Duplicates `127.0.0.1` UDP host candidate lines as `10.0.2.2` so QEMU Android Emulator
-/// SLIRP networking can reach the host loopback UDP socket directly without Firewall blocks.
-fn inject_android_emulator_candidates(sdp: &str) -> String {
+pub fn inject_android_emulator_candidates(sdp: &str) -> String {
     let mut out = String::with_capacity(sdp.len() + 256);
     for line in sdp.lines() {
         out.push_str(line);
@@ -936,17 +934,20 @@ fn inject_android_emulator_candidates(sdp: &str) -> String {
     out
 }
 
-async fn delete_whep(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> StatusCode {
-    if let Some(pc) = state.viewers.lock().await.remove(&id) {
+async fn delete_whep(
+    State(state): State<Arc<StreamingState>>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    if let Some(record) = state.viewers.lock().await.remove(&id) {
         info!("Viewer [{}] disconnected via DELETE", id);
-        let _ = pc.close().await;
+        let _ = record.pc.close().await;
         StatusCode::OK
     } else {
         StatusCode::NOT_FOUND
     }
 }
 
-async fn index_page(State(state): State<Arc<AppState>>) -> Html<String> {
+async fn index_page(State(state): State<Arc<StreamingState>>) -> Html<String> {
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="zh-CN">
@@ -961,8 +962,6 @@ async fn index_page(State(state): State<Arc<AppState>>) -> Html<String> {
   #hud {{ position: fixed; top: 14px; left: 14px; display: flex; align-items: center; gap: 10px; background: rgba(15,15,20,0.78); backdrop-filter: blur(8px); padding: 10px 14px; border-radius: 10px; font-size: 13px; border: 1px solid rgba(255,255,255,0.12); transition: opacity 0.3s; }}
   .dot {{ display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; }}
   .dot.live {{ background: #22c55e; }}
-  #upd {{ display: none; background: #16a34a; color: #fff; border: none; border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 600; cursor: pointer; }}
-  #upd:hover {{ background: #15803d; }}
 </style>
 </head>
 <body>
@@ -970,44 +969,13 @@ async fn index_page(State(state): State<Arc<AppState>>) -> Html<String> {
   <div id="hud">
     <span id="dot" class="dot"></span>
     <span id="status">正在连接 {name} (v{ver})...</span>
-    <button id="upd" onclick="applyUpdate(event)">立即更新</button>
   </div>
 <script>
 const video = document.getElementById('v');
 const statusEl = document.getElementById('status');
 const dotEl = document.getElementById('dot');
 const hudEl = document.getElementById('hud');
-const updBtn = document.getElementById('upd');
 let pc = null;
-
-async function pollUpdate() {{
-  try {{
-    const res = await fetch('/api/update/status');
-    const data = await res.json();
-    if (data.state === 'ready' && data.version) {{
-      updBtn.style.display = 'inline-block';
-      updBtn.textContent = '新版本 v' + data.version + ' 已就绪 · 立即更新';
-      hudEl.style.opacity = '1';
-    }} else {{
-      updBtn.style.display = 'none';
-    }}
-  }} catch (_) {{}}
-}}
-setInterval(pollUpdate, 6000);
-pollUpdate();
-
-async function applyUpdate(ev) {{
-  ev.stopPropagation();
-  updBtn.disabled = true;
-  updBtn.textContent = '正在重启更新...';
-  try {{
-    await fetch('/api/update/apply', {{ method: 'POST' }});
-    statusEl.textContent = '服务端正在重启升级，稍后自动重连...';
-    setTimeout(() => location.reload(), 2000);
-  }} catch (_) {{
-    setTimeout(() => location.reload(), 2000);
-  }}
-}}
 
 async function connect() {{
   try {{
@@ -1055,7 +1023,7 @@ connect();
 </body>
 </html>"#,
         name = state.server_name,
-        ver = updater::CURRENT_VERSION
+        ver = CURRENT_VERSION
     );
     Html(html)
 }
@@ -1067,12 +1035,10 @@ mod tests {
     #[test]
     fn test_rtp_continuity_across_restarts() {
         let cont = RtpContinuity::new();
-        // First OBS session starts at seq=100, ts=90000
         let (seq_off1, ts_off1) = cont.compute_session_offsets(100, 90_000, 3_000);
         assert_eq!((seq_off1, ts_off1), (0, 0));
         cont.record_out(150, 240_000);
 
-        // Second OBS session restarts with lower random seq=10, ts=5000
         let (seq_off2, ts_off2) = cont.compute_session_offsets(10, 5_000, 3_000);
         assert_eq!(10u16.wrapping_add(seq_off2), 151);
         assert_eq!(5_000u32.wrapping_add(ts_off2), 243_000);

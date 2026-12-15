@@ -1,33 +1,34 @@
-# OBS LAN Display Server (Rust)
+# OBS LAN Display Desktop App (Tauri 2 + Rust)
 
-超低延迟（局域网 `<80ms`）的 OBS 画面无线推流桌面服务端，无需安装虚拟显示器驱动。配套 Flutter 手机客户端仓库：[wzsg/obs-lan-display-app](https://github.com/wzsg/obs-lan-display-app)。
+超低延迟（局域网 `<80ms`）的 OBS 画面无线推流 **Tauri 2 桌面客户端**，无需安装任何虚拟显示器驱动。配套 Flutter 手机客户端仓库：[wzsg/obs-lan-display-app](https://github.com/wzsg/obs-lan-display-app)。
 
 ## 核心特性
 
-- **纯原生 mDNS 自动广播 (`mdns-sd`)**：在局域网自动注册 `_obsdisplay._tcp.local.` 服务，手机打开配套 App 即可零配置自动发现并连接（在 Windows 上无需安装 Apple Bonjour）。
-- **OBS WHIP 原生接入 (`POST /whip`)**：直接对接 OBS Studio 30.0+ 内置的 WHIP (WebRTC) 推流，无需任何 OBS 第三方插件。
-- **WHEP 零转码极速分发 (`POST /whep`)**：RTP 视频包零拷贝直通转发，CPU 占用率接近 0%。
-- **Wi-Fi 防花屏与秒开画面**：
-  - 内置 WebRTC `NACK` 毫秒级丢包重传，抵御局域网 Wi-Fi 抖动。
-  - 客户端接入瞬间自动向 OBS 发送 `RTCP PLI` 关键帧请求，实现点开秒出画面。
-  - 内置 RTP 序列号与时间戳连续性重写（`RtpContinuity`）：OBS 随时停止再重新开播，已连接的手机端无需断开即可无缝续播。
-- **自带网页预览与模拟器穿透**：浏览器可直接访问 `http://<电脑局域网IP>:8080/` 全屏预览；同时自动兼容本机 Android 模拟器 `10.0.2.2` 回环 UDP 候选穿透。
-- **GitHub 后台静默自动更新 (`self-replace`)**：启动后自动检查 GitHub Releases 中的静态清单 `latest.json`，在后台静默下载对应平台的最新版二进制并校验 `SHA256`；校验就绪后只需在终端输入 `u` 回车，或在网页/手机端点击 **“立即更新”**，即可原子替换自身并无缝热重启。
+- **Tauri 2 原生桌面图形控制台**：
+  - 实时查看 OBS 推流状态、实时视频码率（Mbps）、累计转发包数及在线手机设备列表。
+  - 一键复制 `http://127.0.0.1:8080/whip` 推流地址，内置可随时开关的低延迟本地画面预览窗。
+  - 支持 **隐藏到系统托盘**（点击窗口关闭按钮保持后台静默推流）、**开机自动启动** 与 **单实例防重复打开**。
+- **纯原生 mDNS 自动广播 (`mdns-sd`)**：在局域网自动注册 `_obsdisplay._tcp.local.` 服务，手机打开配套 App 即可零配置自动发现并连接（Windows 无需安装 Apple Bonjour）。
+- **OBS WHIP 原生接入 + WHEP 零转码分发**：
+  - 直接对接 OBS Studio 30.0+ 内置的 `WHIP` 推流，RTP 视频包零拷贝直通转发，CPU 占用率极低。
+  - 内置 `NACK` 毫秒级丢包重传、`RTCP PLI` 关键帧秒开请求，以及 `RtpContinuity` 序列号/时间戳连续性重写（OBS 停止后再重新开播，手机无需重连即可无缝续播）。
+- **安装包分发 + 官方 Ed25519 签名静默自动更新 (`tauri-plugin-updater`)**：
+  - 提供标准 Windows **`setup.exe` (NSIS) / `.msi`**、macOS **`.dmg`**、Linux **`.deb` / `.AppImage`** 安装包。
+  - 后台自动检查 GitHub Releases 中的签名清单 `latest.json` 并静默下载更新包；校验通过后在桌面窗口与手机端同时提示一键安装重启升级。
 
-## 编译与运行
+## 本地开发与打包
+
+需要安装 **Rust 工具链** 与 **Node.js (LTS)**：
 
 ```bash
-cargo run --release
+npm install
+
+# 启动开发调试窗口
+npm run dev
+
+# 编译生产环境安装包（如 Windows setup.exe / .msi）
+npm run build
 ```
-
-默认监听端口为 `8080`，可通过环境变量 `OBS_SERVER_PORT` 修改：
-
-```powershell
-$env:OBS_SERVER_PORT = "8080"
-cargo run --release
-```
-
-> **防火墙提示**：首次在 Windows 上运行时，请允许程序通过 Windows Defender 防火墙（勾选专用网络与公用网络），以便局域网手机发现并建立 WebRTC UDP 连接。
 
 ## OBS Studio 推流设置
 
@@ -39,20 +40,3 @@ cargo run --release
    - **关键帧间隔**：`1 s`
    - **最大 B 帧**：`0`（关闭 B 帧可消除解码重排延迟；x264 建议开启 `tune=zerolatency`，NVENC 建议选择超低延迟调优）
 3. 点击 **开始直播**。
-
-### 无 OBS 快速测试
-
-若本机安装了支持 WHIP muxer 的 FFmpeg（7.1+），可直接运行测试脚本推送 60fps 动态彩条流：
-
-```powershell
-.\push-test-stream.ps1
-```
-
-## HTTP 接口说明
-
-| 路径 | 方法 | 说明 |
-| --- | --- | --- |
-| `/` | `GET` | 内置零依赖 WebRTC 网页全屏播放器 |
-| `/api/info` | `GET` | 服务状态、局域网 IP、当前推流状态与在线观看端数量 JSON |
-| `/whip` | `POST` | OBS WHIP 推流 SDP 握手入口 (`application/sdp`) |
-| `/whep` | `POST` | 手机 App / 播放器 WHEP 拉流 SDP 握手入口 (`application/sdp`) |
