@@ -1,3 +1,5 @@
+mod updater;
+
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -19,7 +21,10 @@ use axum::{
 };
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use serde::Serialize;
-use tokio::sync::{watch, Mutex, RwLock};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    sync::{watch, Mutex, Notify, RwLock},
+};
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -112,12 +117,14 @@ struct AppState {
     audio_packets: AtomicU64,
     stream_epoch: AtomicU64,
     pli_tx: watch::Sender<u64>,
+    updater: Arc<updater::Updater>,
 }
 
 #[derive(Serialize)]
 struct ServerInfoResponse {
     server_name: String,
     version: &'static str,
+    protocol_version: u32,
     port: u16,
     lan_ips: Vec<String>,
     whip_endpoint: String,
@@ -127,6 +134,22 @@ struct ServerInfoResponse {
     viewer_count: usize,
     video_packets: u64,
     audio_packets: u64,
+    update_ready_version: Option<String>,
+}
+
+#[derive(Serialize)]
+struct UpdateStatusResponse {
+    current_version: &'static str,
+    protocol_version: u32,
+    #[serde(flatten)]
+    status: updater::UpdateStatus,
+}
+
+#[derive(Serialize)]
+struct UpdateActionResponse {
+    ok: bool,
+    message: String,
+    restarting_to: Option<String>,
 }
 
 #[tokio::main]
@@ -137,6 +160,14 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| "obs_lan_server=info".into()),
         )
         .init();
+
+    // Capture current executable path & CLI args BEFORE any self_replace occurs
+    let launch_exe = std::env::current_exe().ok();
+    let launch_args: Vec<String> = std::env::args().skip(1).collect();
+
+    let restart_notify = Arc::new(Notify::new());
+    let updater = updater::Updater::new(restart_notify.clone())?;
+    updater.spawn_background_loop();
 
     let port: u16 = std::env::var("OBS_SERVER_PORT")
         .ok()
@@ -201,10 +232,28 @@ async fn main() -> Result<()> {
         audio_packets: AtomicU64::new(0),
         stream_epoch: AtomicU64::new(0),
         pli_tx,
+        updater: updater.clone(),
     });
 
+    // Allow pressing 'u' + Enter in terminal to apply a staged silent update & restart
+    {
+        let updater_stdin = updater.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(tokio::io::stdin()).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let cmd = line.trim().to_lowercase();
+                if cmd == "u" || cmd == "update" {
+                    match updater_stdin.apply_and_schedule_restart().await {
+                        Ok(ver) => println!("正在重启并升级到 v{} ...", ver),
+                        Err(e) => println!("无法执行更新: {}", e),
+                    }
+                }
+            }
+        });
+    }
+
     // Start mDNS broadcaster so mobile Flutter app discovers this desktop automatically
-    let _mdns_guard = start_mdns_advertisement(&host_label, port, &lan_ips);
+    let mdns_guard = start_mdns_advertisement(&host_label, port, &lan_ips);
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -215,6 +264,9 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/", get(index_page))
         .route("/api/info", get(get_info))
+        .route("/api/update/status", get(get_update_status))
+        .route("/api/update/check", post(trigger_update_check))
+        .route("/api/update/apply", post(apply_update))
         .route("/whip", post(handle_whip))
         .route("/whip/:id", delete(delete_whip))
         .route("/whep", post(handle_whep))
@@ -224,7 +276,10 @@ async fn main() -> Result<()> {
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     println!("==========================================================");
-    println!("  OBS LAN Ultra-Low-Latency Streaming Server (Rust)");
+    println!(
+        "  OBS LAN Ultra-Low-Latency Streaming Server v{}",
+        updater::CURRENT_VERSION
+    );
     println!("==========================================================");
     println!("  Server Name   : {}", host_label);
     println!("  OBS WHIP URL  : http://127.0.0.1:{}/whip", port);
@@ -239,7 +294,32 @@ async fn main() -> Result<()> {
     println!("==========================================================");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    let should_restart = tokio::select! {
+        res = axum::serve(listener, app) => {
+            res?;
+            false
+        }
+        _ = restart_notify.notified() => {
+            // Brief pause so HTTP 200 response of POST /api/update/apply flushes cleanly
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            true
+        }
+    };
+
+    if let Some(mdns) = mdns_guard {
+        let _ = mdns.shutdown();
+    }
+
+    if should_restart {
+        if let Some(exe) = launch_exe {
+            info!("Spawning updated executable: {:?}", exe);
+            std::process::Command::new(exe)
+                .args(&launch_args)
+                .spawn()
+                .context("Failed to spawn updated binary")?;
+        }
+    }
+
     Ok(())
 }
 
@@ -281,10 +361,8 @@ fn detect_lan_ipv4s() -> Vec<Ipv4Addr> {
                     || lower.contains("virtualbox");
                 if is_virtual {
                     secondary.push(v4);
-                } else {
-                    if !primary.contains(&v4) {
-                        primary.push(v4);
-                    }
+                } else if !primary.contains(&v4) {
+                    primary.push(v4);
                 }
             }
         }
@@ -379,9 +457,11 @@ fn start_mdns_advertisement(
 
 async fn get_info(State(state): State<Arc<AppState>>) -> Json<ServerInfoResponse> {
     let viewer_count = state.viewers.lock().await.len();
+    let update_ready_version = state.updater.ready_version().await;
     Json(ServerInfoResponse {
         server_name: state.server_name.clone(),
-        version: "0.1.0",
+        version: updater::CURRENT_VERSION,
+        protocol_version: updater::PROTOCOL_VERSION,
         port: state.port,
         lan_ips: state.lan_ips.iter().map(|ip| ip.to_string()).collect(),
         whip_endpoint: "/whip".to_string(),
@@ -391,7 +471,51 @@ async fn get_info(State(state): State<Arc<AppState>>) -> Json<ServerInfoResponse
         viewer_count,
         video_packets: state.video_packets.load(Ordering::Relaxed),
         audio_packets: state.audio_packets.load(Ordering::Relaxed),
+        update_ready_version,
     })
+}
+
+async fn get_update_status(State(state): State<Arc<AppState>>) -> Json<UpdateStatusResponse> {
+    Json(UpdateStatusResponse {
+        current_version: updater::CURRENT_VERSION,
+        protocol_version: updater::PROTOCOL_VERSION,
+        status: state.updater.status().await,
+    })
+}
+
+async fn trigger_update_check(State(state): State<Arc<AppState>>) -> Json<UpdateActionResponse> {
+    let updater = state.updater.clone();
+    tokio::spawn(async move {
+        let _ = updater.check_and_stage().await;
+    });
+    Json(UpdateActionResponse {
+        ok: true,
+        message: "已触发后台更新检查".to_string(),
+        restarting_to: None,
+    })
+}
+
+async fn apply_update(
+    State(state): State<Arc<AppState>>,
+) -> (StatusCode, Json<UpdateActionResponse>) {
+    match state.updater.apply_and_schedule_restart().await {
+        Ok(ver) => (
+            StatusCode::OK,
+            Json(UpdateActionResponse {
+                ok: true,
+                message: format!("正在重启并升级到 v{}", ver),
+                restarting_to: Some(ver),
+            }),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(UpdateActionResponse {
+                ok: false,
+                message: e.to_string(),
+                restarting_to: None,
+            }),
+        ),
+    }
 }
 
 async fn request_keyframe(state: &AppState) {
@@ -834,20 +958,56 @@ async fn index_page(State(state): State<Arc<AppState>>) -> Html<String> {
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   body {{ background: #000; color: #eee; font-family: system-ui, sans-serif; height: 100vh; overflow: hidden; display: flex; align-items: center; justify-content: center; }}
   video {{ width: 100vw; height: 100vh; object-fit: contain; background: #000; }}
-  #hud {{ position: fixed; top: 14px; left: 14px; background: rgba(15,15,20,0.78); backdrop-filter: blur(8px); padding: 10px 14px; border-radius: 10px; font-size: 13px; border: 1px solid rgba(255,255,255,0.12); transition: opacity 0.3s; }}
-  .dot {{ display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: #f59e0b; }}
+  #hud {{ position: fixed; top: 14px; left: 14px; display: flex; align-items: center; gap: 10px; background: rgba(15,15,20,0.78); backdrop-filter: blur(8px); padding: 10px 14px; border-radius: 10px; font-size: 13px; border: 1px solid rgba(255,255,255,0.12); transition: opacity 0.3s; }}
+  .dot {{ display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; }}
   .dot.live {{ background: #22c55e; }}
+  #upd {{ display: none; background: #16a34a; color: #fff; border: none; border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 600; cursor: pointer; }}
+  #upd:hover {{ background: #15803d; }}
 </style>
 </head>
 <body>
   <video id="v" autoplay playsinline muted></video>
-  <div id="hud"><span id="dot" class="dot"></span><span id="status">正在连接 {name}...</span></div>
+  <div id="hud">
+    <span id="dot" class="dot"></span>
+    <span id="status">正在连接 {name} (v{ver})...</span>
+    <button id="upd" onclick="applyUpdate(event)">立即更新</button>
+  </div>
 <script>
 const video = document.getElementById('v');
 const statusEl = document.getElementById('status');
 const dotEl = document.getElementById('dot');
 const hudEl = document.getElementById('hud');
+const updBtn = document.getElementById('upd');
 let pc = null;
+
+async function pollUpdate() {{
+  try {{
+    const res = await fetch('/api/update/status');
+    const data = await res.json();
+    if (data.state === 'ready' && data.version) {{
+      updBtn.style.display = 'inline-block';
+      updBtn.textContent = '新版本 v' + data.version + ' 已就绪 · 立即更新';
+      hudEl.style.opacity = '1';
+    }} else {{
+      updBtn.style.display = 'none';
+    }}
+  }} catch (_) {{}}
+}}
+setInterval(pollUpdate, 6000);
+pollUpdate();
+
+async function applyUpdate(ev) {{
+  ev.stopPropagation();
+  updBtn.disabled = true;
+  updBtn.textContent = '正在重启更新...';
+  try {{
+    await fetch('/api/update/apply', {{ method: 'POST' }});
+    statusEl.textContent = '服务端正在重启升级，稍后自动重连...';
+    setTimeout(() => location.reload(), 2000);
+  }} catch (_) {{
+    setTimeout(() => location.reload(), 2000);
+  }}
+}}
 
 async function connect() {{
   try {{
@@ -894,7 +1054,8 @@ connect();
 </script>
 </body>
 </html>"#,
-        name = state.server_name
+        name = state.server_name,
+        ver = updater::CURRENT_VERSION
     );
     Html(html)
 }

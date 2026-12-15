@@ -1,4 +1,5 @@
 /target/
+/.obs-lan-updates/
 **/*.rs.bk
 *.pdb
 .DS_Store
