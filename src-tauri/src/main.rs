@@ -103,6 +103,19 @@ async fn install_ready_update(backend: State<'_, Arc<ManagedBackend>>) -> Result
 }
 
 #[tauri::command]
+async fn disconnect_viewer_session(
+    backend: State<'_, Arc<ManagedBackend>>,
+    id: String,
+) -> Result<bool, String> {
+    let streaming_opt = backend.streaming.read().await.clone();
+    if let Some(s) = streaming_opt {
+        Ok(s.disconnect_viewer(&id).await)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
 fn open_browser_url(url: String) -> Result<(), String> {
     open::that(url).map_err(|e| e.to_string())
 }
@@ -237,6 +250,7 @@ fn main() {
             set_close_to_tray,
             check_for_update,
             install_ready_update,
+            disconnect_viewer_session,
             open_browser_url,
             hide_window_to_tray,
             quit_application,

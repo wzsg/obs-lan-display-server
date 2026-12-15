@@ -105,6 +105,7 @@ impl RtpContinuity {
 
 pub struct ViewerRecord {
     pub id: String,
+    pub client_key: Option<String>,
     pub remote_ip: String,
     pub connected_at: Instant,
     pub pc: Arc<RTCPeerConnection>,
@@ -112,6 +113,7 @@ pub struct ViewerRecord {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ViewerSummary {
+    pub full_id: String,
     pub id: String,
     pub remote_ip: String,
     pub connected_secs: u64,
@@ -175,12 +177,30 @@ struct UpdateActionResponse {
 }
 
 impl StreamingState {
+    pub async fn disconnect_viewer(&self, target_id: &str) -> bool {
+        let removed = {
+            let mut guard = self.viewers.lock().await;
+            let found_key = guard
+                .keys()
+                .find(|k| *k == target_id || k.starts_with(target_id))
+                .cloned();
+            found_key.and_then(|k| guard.remove(&k))
+        };
+        if let Some(rec) = removed {
+            let _ = rec.pc.close().await;
+            true
+        } else {
+            false
+        }
+    }
+
     pub async fn snapshot(&self) -> ServerInfoResponse {
         let viewers_guard = self.viewers.lock().await;
         let now = Instant::now();
         let mut viewers: Vec<ViewerSummary> = viewers_guard
             .values()
             .map(|v| ViewerSummary {
+                full_id: v.id.clone(),
                 id: v.id.chars().take(8).collect(),
                 remote_ip: v.remote_ip.clone(),
                 connected_secs: now.duration_since(v.connected_at).as_secs(),
@@ -775,6 +795,12 @@ async fn handle_whep(
         .unwrap_or("")
         .to_string();
 
+    let client_id_header = headers
+        .get("x-viewer-client-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let pc = Arc::new(
         state
             .webrtc_api
@@ -841,12 +867,35 @@ async fn handle_whep(
                             request_keyframe(&state_inner).await;
                         });
                     }
-                    RTCIceConnectionState::Failed | RTCIceConnectionState::Closed => {
+                    RTCIceConnectionState::Disconnected
+                    | RTCIceConnectionState::Failed
+                    | RTCIceConnectionState::Closed => {
                         if let Some(removed) = state_inner.viewers.lock().await.remove(&vid_inner) {
                             let _ = removed.pc.close().await;
                         }
                     }
                     _ => {}
+                }
+            })
+        }));
+    }
+
+    {
+        let state_clone = state.clone();
+        let vid = viewer_id.clone();
+        pc.on_peer_connection_state_change(Box::new(move |pc_state: RTCPeerConnectionState| {
+            let state_inner = state_clone.clone();
+            let vid_inner = vid.clone();
+            Box::pin(async move {
+                if matches!(
+                    pc_state,
+                    RTCPeerConnectionState::Disconnected
+                        | RTCPeerConnectionState::Failed
+                        | RTCPeerConnectionState::Closed
+                ) {
+                    if let Some(removed) = state_inner.viewers.lock().await.remove(&vid_inner) {
+                        let _ = removed.pc.close().await;
+                    }
                 }
             })
         }));
@@ -898,15 +947,52 @@ async fn handle_whep(
         remote_addr.ip().to_string()
     };
 
-    state.viewers.lock().await.insert(
-        viewer_id.clone(),
-        ViewerRecord {
-            id: viewer_id.clone(),
-            remote_ip: remote_label,
-            connected_at: Instant::now(),
-            pc,
-        },
-    );
+    let client_key = if let Some(cid) = client_id_header {
+        Some(format!("cid:{}", cid))
+    } else if remote_addr.ip().is_loopback() && host_header.starts_with("10.0.2.2") {
+        Some("emu:10.0.2.2".to_string())
+    } else if !remote_addr.ip().is_loopback() {
+        Some(format!("ip:{}", remote_addr.ip()))
+    } else {
+        None
+    };
+
+    // Evict any superseded zombie session from the exact same client/device immediately
+    let mut evicted_pcs = Vec::new();
+    {
+        let mut guard = state.viewers.lock().await;
+        if let Some(ref key) = client_key {
+            let stale_ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, rec)| rec.client_key.as_deref() == Some(key.as_str()))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for sid in stale_ids {
+                if let Some(old_rec) = guard.remove(&sid) {
+                    evicted_pcs.push(old_rec.pc);
+                }
+            }
+        }
+
+        guard.insert(
+            viewer_id.clone(),
+            ViewerRecord {
+                id: viewer_id.clone(),
+                client_key,
+                remote_ip: remote_label,
+                connected_at: Instant::now(),
+                pc,
+            },
+        );
+    }
+
+    if !evicted_pcs.is_empty() {
+        tokio::spawn(async move {
+            for old_pc in evicted_pcs {
+                let _ = old_pc.close().await;
+            }
+        });
+    }
 
     let location = format!("/whep/{}", viewer_id);
     Ok((

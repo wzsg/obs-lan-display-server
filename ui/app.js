@@ -196,11 +196,20 @@ function renderViewers(viewers) {
           <span class="viewer-dot"></span>
           <span>${v.remote_ip}<span class="viewer-id">#${v.id}</span></span>
         </div>
-        <span class="metric-sub">在线 ${formatDuration(v.connected_secs)}</span>
+        <div class="btn-group">
+          <span class="metric-sub">在线 ${formatDuration(v.connected_secs)}</span>
+          <button class="btn btn-danger-ghost btn-sm" onclick="kickViewer('${v.full_id}')">断开</button>
+        </div>
       </div>`
     )
     .join('');
 }
+
+window.kickViewer = async function (fullId) {
+  if (!invoke) return;
+  await invoke('disconnect_viewer_session', { id: fullId });
+  refreshDashboard();
+};
 
 async function startLocalPreview() {
   stopLocalPreview();
