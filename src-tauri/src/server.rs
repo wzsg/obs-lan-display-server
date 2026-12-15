@@ -17,6 +17,7 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use serde::Serialize;
 use tokio::sync::{watch, Mutex, RwLock};
@@ -100,6 +101,167 @@ impl RtpContinuity {
     pub fn record_out(&self, out_seq: u16, out_ts: u32) {
         self.last_out_seq.store(out_seq, Ordering::Relaxed);
         self.last_out_ts.store(out_ts, Ordering::Relaxed);
+    }
+
+    pub fn next_seq(&self, first_seq_hint: u16) -> u16 {
+        if !self.initialized.swap(true, Ordering::SeqCst) {
+            self.last_out_seq.store(first_seq_hint, Ordering::Relaxed);
+            first_seq_hint
+        } else {
+            let next = self.last_out_seq.load(Ordering::Relaxed).wrapping_add(1);
+            self.last_out_seq.store(next, Ordering::Relaxed);
+            next
+        }
+    }
+
+    pub fn compute_ts_offset(&self, first_ts: u32, ts_step: u32) -> u32 {
+        let prev_ts = self.last_out_ts.load(Ordering::Relaxed);
+        if prev_ts == 0 {
+            0
+        } else {
+            prev_ts.wrapping_add(ts_step).wrapping_sub(first_ts)
+        }
+    }
+
+    pub fn record_ts(&self, out_ts: u32) {
+        self.last_out_ts.store(out_ts, Ordering::Relaxed);
+    }
+}
+
+/// Caches H.264 SPS (NAL 7) and PPS (NAL 8) from SDP `sprop-parameter-sets` and live RTP packets,
+/// and synthesizes an RFC 6184 STAP-A (NAL 24) `[SPS, PPS]` payload before IDR keyframes whenever
+/// the upstream encoder (e.g. NVENC without repeat_headers) omits in-band parameter sets.
+#[derive(Default)]
+pub struct H264ParamCache {
+    pub sps: Option<Vec<u8>>,
+    pub pps: Option<Vec<u8>>,
+    saw_params_before_idr: bool,
+}
+
+impl H264ParamCache {
+    pub fn seed_from_sdp(&mut self, sdp: &str) {
+        for line in sdp.lines() {
+            if let Some(idx) = line.find("sprop-parameter-sets=") {
+                let rest = &line[idx + "sprop-parameter-sets=".len()..];
+                let param_str = rest.split(';').next().unwrap_or("").trim();
+                let mut parts = param_str.split(',');
+                if let (Some(b64_sps), Some(b64_pps)) = (parts.next(), parts.next()) {
+                    if let Ok(sps_bytes) = BASE64_STANDARD.decode(b64_sps.trim()) {
+                        if !sps_bytes.is_empty() && (sps_bytes[0] & 0x1F) == 7 {
+                            self.sps = Some(sps_bytes);
+                        }
+                    }
+                    if let Ok(pps_bytes) = BASE64_STANDARD.decode(b64_pps.trim()) {
+                        if !pps_bytes.is_empty() && (pps_bytes[0] & 0x1F) == 8 {
+                            self.pps = Some(pps_bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Inspects an incoming H.264 RTP payload. If it is the start of an IDR keyframe and
+    /// SPS/PPS were not just emitted in-band, returns a ready-to-send RFC 6184 STAP-A payload.
+    pub fn inspect_and_maybe_build_stap_a(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
+        if payload.is_empty() {
+            return None;
+        }
+        let nal_type = payload[0] & 0x1F;
+        match nal_type {
+            7 => {
+                self.sps = Some(payload.to_vec());
+                self.saw_params_before_idr = true;
+                None
+            }
+            8 => {
+                self.pps = Some(payload.to_vec());
+                self.saw_params_before_idr = true;
+                None
+            }
+            24 => {
+                // STAP-A: [header(1B), len(2B), nalu..., len(2B), nalu...]
+                let mut pos = 1usize;
+                let mut has_idr = false;
+                while pos + 2 <= payload.len() {
+                    let nalu_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
+                    pos += 2;
+                    if nalu_len == 0 || pos + nalu_len > payload.len() {
+                        break;
+                    }
+                    let nalu = &payload[pos..pos + nalu_len];
+                    let inner_type = nalu[0] & 0x1F;
+                    if inner_type == 7 {
+                        self.sps = Some(nalu.to_vec());
+                        self.saw_params_before_idr = true;
+                    } else if inner_type == 8 {
+                        self.pps = Some(nalu.to_vec());
+                        self.saw_params_before_idr = true;
+                    } else if inner_type == 5 {
+                        has_idr = true;
+                    }
+                    pos += nalu_len;
+                }
+                if has_idr && !self.saw_params_before_idr {
+                    self.build_stap_a()
+                } else {
+                    if has_idr {
+                        self.saw_params_before_idr = false;
+                    }
+                    None
+                }
+            }
+            5 => {
+                let inject = if !self.saw_params_before_idr {
+                    self.build_stap_a()
+                } else {
+                    None
+                };
+                self.saw_params_before_idr = false;
+                inject
+            }
+            28 if payload.len() >= 2 => {
+                // FU-A fragmented NALU
+                let fu_header = payload[1];
+                let is_start = (fu_header & 0x80) != 0;
+                let inner_type = fu_header & 0x1F;
+                if is_start && inner_type == 5 {
+                    let inject = if !self.saw_params_before_idr {
+                        self.build_stap_a()
+                    } else {
+                        None
+                    };
+                    self.saw_params_before_idr = false;
+                    inject
+                } else {
+                    if is_start && (1..=4).contains(&inner_type) {
+                        self.saw_params_before_idr = false;
+                    }
+                    None
+                }
+            }
+            1..=4 => {
+                self.saw_params_before_idr = false;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn build_stap_a(&self) -> Option<Vec<u8>> {
+        let (Some(sps), Some(pps)) = (&self.sps, &self.pps) else {
+            return None;
+        };
+        if sps.len() > u16::MAX as usize || pps.len() > u16::MAX as usize {
+            return None;
+        }
+        let mut out = Vec::with_capacity(1 + 2 + sps.len() + 2 + pps.len());
+        out.push(0x78); // F=0, NRI=3 (0x60), Type=24 STAP-A (0x18)
+        out.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        out.extend_from_slice(sps);
+        out.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        out.extend_from_slice(pps);
+        Some(out)
     }
 }
 
@@ -617,6 +779,8 @@ async fn handle_whip(
         }));
     }
 
+    let offer_sdp_for_params = offer_sdp.clone();
+
     {
         let state_clone = state.clone();
         let whip_ref = whip_session.clone();
@@ -624,6 +788,7 @@ async fn handle_whip(
             move |track: Arc<TrackRemote>, _receiver, _transceiver| {
                 let state_inner = state_clone.clone();
                 let whip_inner = whip_ref.clone();
+                let sdp_copy = offer_sdp_for_params.clone();
                 Box::pin(async move {
                     let kind = track.kind();
                     let ssrc = track.ssrc();
@@ -658,23 +823,37 @@ async fn handle_whip(
 
                         let out_track = state_inner.video_track.clone();
                         tokio::spawn(async move {
-                            let mut offsets: Option<(u16, u32)> = None;
+                            let mut ts_offset: Option<u32> = None;
+                            let mut param_cache = H264ParamCache::default();
+                            param_cache.seed_from_sdp(&sdp_copy);
+
                             while let Ok((mut rtp_pkt, _)) = track.read_rtp().await {
-                                let (seq_off, ts_off) = *offsets.get_or_insert_with(|| {
-                                    state_inner.video_continuity.compute_session_offsets(
-                                        rtp_pkt.header.sequence_number,
-                                        rtp_pkt.header.timestamp,
-                                        3000,
-                                    )
+                                let ts_off = *ts_offset.get_or_insert_with(|| {
+                                    state_inner
+                                        .video_continuity
+                                        .compute_ts_offset(rtp_pkt.header.timestamp, 3000)
                                 });
-                                rtp_pkt.header.sequence_number =
-                                    rtp_pkt.header.sequence_number.wrapping_add(seq_off);
-                                rtp_pkt.header.timestamp =
-                                    rtp_pkt.header.timestamp.wrapping_add(ts_off);
-                                state_inner.video_continuity.record_out(
-                                    rtp_pkt.header.sequence_number,
-                                    rtp_pkt.header.timestamp,
-                                );
+                                let mapped_ts = rtp_pkt.header.timestamp.wrapping_add(ts_off);
+                                state_inner.video_continuity.record_ts(mapped_ts);
+
+                                // Auto-inject cached SPS+PPS (STAP-A) before IDR keyframes so late-joining phones decode instantly!
+                                if let Some(stap_payload) = param_cache
+                                    .inspect_and_maybe_build_stap_a(rtp_pkt.payload.as_ref())
+                                {
+                                    let mut stap_pkt = rtp_pkt.clone();
+                                    stap_pkt.header.marker = false;
+                                    stap_pkt.header.timestamp = mapped_ts;
+                                    stap_pkt.header.sequence_number = state_inner
+                                        .video_continuity
+                                        .next_seq(rtp_pkt.header.sequence_number);
+                                    stap_pkt.payload = stap_payload.into();
+                                    let _ = out_track.write_rtp(&stap_pkt).await;
+                                }
+
+                                rtp_pkt.header.timestamp = mapped_ts;
+                                rtp_pkt.header.sequence_number = state_inner
+                                    .video_continuity
+                                    .next_seq(rtp_pkt.header.sequence_number);
 
                                 state_inner.video_packets.fetch_add(1, Ordering::Relaxed);
                                 state_inner
@@ -1146,5 +1325,30 @@ mod tests {
         let out = inject_android_emulator_candidates(sample_sdp);
         assert!(out.contains(" 127.0.0.1 60405 "));
         assert!(out.contains(" 10.0.2.2 60405 "));
+    }
+
+    #[test]
+    fn test_h264_param_cache_stap_a_injection() {
+        let mut cache = H264ParamCache::default();
+        let sps = vec![0x67, 0x42, 0x00, 0x28];
+        let pps = vec![0x68, 0xCE, 0x3C, 0x80];
+
+        // First frame emits SPS + PPS + IDR -> already in-band, no extra injection
+        assert!(cache.inspect_and_maybe_build_stap_a(&sps).is_none());
+        assert!(cache.inspect_and_maybe_build_stap_a(&pps).is_none());
+        let idr_fu_start = vec![0x7C, 0x85, 0xAA, 0xBB]; // FU-A (28), Start=1, Type=5 (IDR)
+        assert!(cache
+            .inspect_and_maybe_build_stap_a(&idr_fu_start)
+            .is_none());
+
+        // Subsequent P-frame (NAL 1) followed by bare IDR without in-band SPS/PPS -> injects STAP-A!
+        assert!(cache
+            .inspect_and_maybe_build_stap_a(&[0x41, 0x9A])
+            .is_none());
+        let injected = cache
+            .inspect_and_maybe_build_stap_a(&idr_fu_start)
+            .expect("should inject STAP-A before bare IDR");
+        assert_eq!(injected[0], 0x78); // STAP-A header
+        assert_eq!(injected.len(), 1 + 2 + sps.len() + 2 + pps.len());
     }
 }
