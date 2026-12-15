@@ -538,7 +538,8 @@ async fn request_keyframe(state: &StreamingState) {
     let next = state.pli_tx.borrow().wrapping_add(1);
     let _ = state.pli_tx.send(next);
 
-    if let Some(whip) = state.active_whip.read().await.clone() {
+    let maybe_whip = { state.active_whip.read().await.clone() };
+    if let Some(whip) = maybe_whip {
         let ssrc = whip.video_ssrc.load(Ordering::Relaxed) as u32;
         if ssrc != 0 {
             let pli = PictureLossIndication {
@@ -559,7 +560,8 @@ async fn handle_whip(
     let offer_sdp = String::from_utf8(body.to_vec())
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid UTF-8 SDP: {}", e)))?;
 
-    if let Some(prev) = state.active_whip.write().await.take() {
+    let prev_whip = { state.active_whip.write().await.take() };
+    if let Some(prev) = prev_whip {
         info!("Closing previous WHIP session {}", prev.id);
         let _ = prev.pc.close().await;
     }
@@ -767,13 +769,18 @@ async fn delete_whip(
     State(state): State<Arc<StreamingState>>,
     Path(id): Path<String>,
 ) -> StatusCode {
-    let mut guard = state.active_whip.write().await;
-    if guard.as_ref().map(|w| w.id == id).unwrap_or(false) {
-        if let Some(whip) = guard.take() {
-            info!("WHIP session {} closed via DELETE", id);
-            state.stream_active.store(false, Ordering::Relaxed);
-            let _ = whip.pc.close().await;
+    let taken = {
+        let mut guard = state.active_whip.write().await;
+        if guard.as_ref().map(|w| w.id == id).unwrap_or(false) {
+            guard.take()
+        } else {
+            None
         }
+    };
+    if let Some(whip) = taken {
+        info!("WHIP session {} closed via DELETE", id);
+        state.stream_active.store(false, Ordering::Relaxed);
+        let _ = whip.pc.close().await;
         StatusCode::OK
     } else {
         StatusCode::NOT_FOUND
@@ -870,7 +877,8 @@ async fn handle_whep(
                     RTCIceConnectionState::Disconnected
                     | RTCIceConnectionState::Failed
                     | RTCIceConnectionState::Closed => {
-                        if let Some(removed) = state_inner.viewers.lock().await.remove(&vid_inner) {
+                        let removed = { state_inner.viewers.lock().await.remove(&vid_inner) };
+                        if let Some(removed) = removed {
                             let _ = removed.pc.close().await;
                         }
                     }
@@ -893,7 +901,8 @@ async fn handle_whep(
                         | RTCPeerConnectionState::Failed
                         | RTCPeerConnectionState::Closed
                 ) {
-                    if let Some(removed) = state_inner.viewers.lock().await.remove(&vid_inner) {
+                    let removed = { state_inner.viewers.lock().await.remove(&vid_inner) };
+                    if let Some(removed) = removed {
                         let _ = removed.pc.close().await;
                     }
                 }
@@ -1024,7 +1033,8 @@ async fn delete_whep(
     State(state): State<Arc<StreamingState>>,
     Path(id): Path<String>,
 ) -> StatusCode {
-    if let Some(record) = state.viewers.lock().await.remove(&id) {
+    let removed = { state.viewers.lock().await.remove(&id) };
+    if let Some(record) = removed {
         info!("Viewer [{}] disconnected via DELETE", id);
         let _ = record.pc.close().await;
         StatusCode::OK
