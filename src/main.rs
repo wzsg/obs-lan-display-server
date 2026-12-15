@@ -33,10 +33,8 @@ use webrtc::{
     ice_transport::ice_connection_state::RTCIceConnectionState,
     interceptor::registry::Registry,
     peer_connection::{
-        configuration::RTCConfiguration,
-        peer_connection_state::RTCPeerConnectionState,
-        sdp::session_description::RTCSessionDescription,
-        RTCPeerConnection,
+        configuration::RTCConfiguration, peer_connection_state::RTCPeerConnectionState,
+        sdp::session_description::RTCSessionDescription, RTCPeerConnection,
     },
     rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication,
     rtp_transceiver::{
@@ -45,9 +43,7 @@ use webrtc::{
         RTCPFeedback,
     },
     track::{
-        track_local::{
-            track_local_static_rtp::TrackLocalStaticRTP, TrackLocal, TrackLocalWriter,
-        },
+        track_local::{track_local_static_rtp::TrackLocalStaticRTP, TrackLocal, TrackLocalWriter},
         track_remote::TrackRemote,
     },
 };
@@ -83,7 +79,10 @@ impl RtpContinuity {
             (0, 0)
         } else {
             let target_seq = self.last_out_seq.load(Ordering::Relaxed).wrapping_add(1);
-            let target_ts = self.last_out_ts.load(Ordering::Relaxed).wrapping_add(ts_step);
+            let target_ts = self
+                .last_out_ts
+                .load(Ordering::Relaxed)
+                .wrapping_add(ts_step);
             (
                 target_seq.wrapping_sub(first_seq),
                 target_ts.wrapping_sub(first_ts),
@@ -233,7 +232,10 @@ async fn main() -> Result<()> {
         println!("  LAN WHEP URL  : http://{}:{}/whep", ip, port);
         println!("  Web Preview   : http://{}:{}/", ip, port);
     }
-    println!("  mDNS Service  : {} (auto-discovery active)", MDNS_SERVICE_TYPE);
+    println!(
+        "  mDNS Service  : {} (auto-discovery active)",
+        MDNS_SERVICE_TYPE
+    );
     println!("==========================================================");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -318,7 +320,13 @@ fn start_mdns_advertisement(
 
     let clean_host: String = host_label
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     let hostname = format!("{}.local.", clean_host);
     let instance_name = format!("OBS-{}", clean_host);
@@ -357,7 +365,10 @@ fn start_mdns_advertisement(
             if let Err(e) = mdns.register(info) {
                 warn!("Failed to register mDNS service: {}", e);
             } else {
-                info!("mDNS service registered as '{}' on port {}", instance_name, port);
+                info!(
+                    "mDNS service registered as '{}' on port {}",
+                    instance_name, port
+                );
             }
         }
         Err(e) => warn!("Invalid mDNS service info: {}", e),
@@ -384,10 +395,7 @@ async fn get_info(State(state): State<Arc<AppState>>) -> Json<ServerInfoResponse
 }
 
 async fn request_keyframe(state: &AppState) {
-    let next = state
-        .pli_tx
-        .borrow()
-        .wrapping_add(1);
+    let next = state.pli_tx.borrow().wrapping_add(1);
     let _ = state.pli_tx.send(next);
 
     if let Some(whip) = state.active_whip.read().await.clone() {
@@ -474,112 +482,117 @@ async fn handle_whip(
     {
         let state_clone = state.clone();
         let whip_ref = whip_session.clone();
-        pc.on_track(Box::new(move |track: Arc<TrackRemote>, _receiver, _transceiver| {
-            let state_inner = state_clone.clone();
-            let whip_inner = whip_ref.clone();
-            Box::pin(async move {
-                let kind = track.kind();
-                let ssrc = track.ssrc();
-                let mime = track.codec().capability.mime_type;
-                info!(
-                    "OBS WHIP track arrived: kind={}, codec={}, ssrc={}",
-                    kind, mime, ssrc
-                );
+        pc.on_track(Box::new(
+            move |track: Arc<TrackRemote>, _receiver, _transceiver| {
+                let state_inner = state_clone.clone();
+                let whip_inner = whip_ref.clone();
+                Box::pin(async move {
+                    let kind = track.kind();
+                    let ssrc = track.ssrc();
+                    let mime = track.codec().capability.mime_type;
+                    info!(
+                        "OBS WHIP track arrived: kind={}, codec={}, ssrc={}",
+                        kind, mime, ssrc
+                    );
 
-                if kind == RTPCodecType::Video {
-                    whip_inner.video_ssrc.store(ssrc as u64, Ordering::Relaxed);
-                    state_inner.stream_active.store(true, Ordering::Relaxed);
+                    if kind == RTPCodecType::Video {
+                        whip_inner.video_ssrc.store(ssrc as u64, Ordering::Relaxed);
+                        state_inner.stream_active.store(true, Ordering::Relaxed);
 
-                    // Spawn periodic / on-demand PLI helper for instant keyframe when viewers join
-                    let pc_pli = whip_inner.pc.clone();
-                    let mut pli_rx = state_inner.pli_tx.subscribe();
-                    tokio::spawn(async move {
-                        // Request an immediate keyframe on stream start
-                        let _ = pc_pli
-                            .write_rtcp(&[Box::new(PictureLossIndication {
-                                sender_ssrc: 0,
-                                media_ssrc: ssrc,
-                            })])
-                            .await;
-                        while pli_rx.changed().await.is_ok() {
+                        // Spawn periodic / on-demand PLI helper for instant keyframe when viewers join
+                        let pc_pli = whip_inner.pc.clone();
+                        let mut pli_rx = state_inner.pli_tx.subscribe();
+                        tokio::spawn(async move {
+                            // Request an immediate keyframe on stream start
                             let _ = pc_pli
                                 .write_rtcp(&[Box::new(PictureLossIndication {
                                     sender_ssrc: 0,
                                     media_ssrc: ssrc,
                                 })])
                                 .await;
-                        }
-                    });
+                            while pli_rx.changed().await.is_ok() {
+                                let _ = pc_pli
+                                    .write_rtcp(&[Box::new(PictureLossIndication {
+                                        sender_ssrc: 0,
+                                        media_ssrc: ssrc,
+                                    })])
+                                    .await;
+                            }
+                        });
 
-                    // Tight zero-copy RTP forwarding loop with monotonic sequence/timestamp continuity
-                    let out_track = state_inner.video_track.clone();
-                    tokio::spawn(async move {
-                        let mut offsets: Option<(u16, u32)> = None;
-                        while let Ok((mut rtp_pkt, _)) = track.read_rtp().await {
-                            let (seq_off, ts_off) = *offsets.get_or_insert_with(|| {
-                                state_inner.video_continuity.compute_session_offsets(
+                        // Tight zero-copy RTP forwarding loop with monotonic sequence/timestamp continuity
+                        let out_track = state_inner.video_track.clone();
+                        tokio::spawn(async move {
+                            let mut offsets: Option<(u16, u32)> = None;
+                            while let Ok((mut rtp_pkt, _)) = track.read_rtp().await {
+                                let (seq_off, ts_off) = *offsets.get_or_insert_with(|| {
+                                    state_inner.video_continuity.compute_session_offsets(
+                                        rtp_pkt.header.sequence_number,
+                                        rtp_pkt.header.timestamp,
+                                        3000,
+                                    )
+                                });
+                                rtp_pkt.header.sequence_number =
+                                    rtp_pkt.header.sequence_number.wrapping_add(seq_off);
+                                rtp_pkt.header.timestamp =
+                                    rtp_pkt.header.timestamp.wrapping_add(ts_off);
+                                state_inner.video_continuity.record_out(
                                     rtp_pkt.header.sequence_number,
                                     rtp_pkt.header.timestamp,
-                                    3000,
-                                )
-                            });
-                            rtp_pkt.header.sequence_number =
-                                rtp_pkt.header.sequence_number.wrapping_add(seq_off);
-                            rtp_pkt.header.timestamp =
-                                rtp_pkt.header.timestamp.wrapping_add(ts_off);
-                            state_inner.video_continuity.record_out(
-                                rtp_pkt.header.sequence_number,
-                                rtp_pkt.header.timestamp,
-                            );
+                                );
 
-                            state_inner.video_packets.fetch_add(1, Ordering::Relaxed);
-                            if let Err(e) = out_track.write_rtp(&rtp_pkt).await {
-                                error!("Error writing video RTP: {}", e);
-                                break;
+                                state_inner.video_packets.fetch_add(1, Ordering::Relaxed);
+                                if let Err(e) = out_track.write_rtp(&rtp_pkt).await {
+                                    error!("Error writing video RTP: {}", e);
+                                    break;
+                                }
                             }
-                        }
-                        info!("OBS video track ended");
-                    });
-                } else if kind == RTPCodecType::Audio {
-                    let out_track = state_inner.audio_track.clone();
-                    tokio::spawn(async move {
-                        let mut offsets: Option<(u16, u32)> = None;
-                        while let Ok((mut rtp_pkt, _)) = track.read_rtp().await {
-                            let (seq_off, ts_off) = *offsets.get_or_insert_with(|| {
-                                state_inner.audio_continuity.compute_session_offsets(
+                            info!("OBS video track ended");
+                        });
+                    } else if kind == RTPCodecType::Audio {
+                        let out_track = state_inner.audio_track.clone();
+                        tokio::spawn(async move {
+                            let mut offsets: Option<(u16, u32)> = None;
+                            while let Ok((mut rtp_pkt, _)) = track.read_rtp().await {
+                                let (seq_off, ts_off) = *offsets.get_or_insert_with(|| {
+                                    state_inner.audio_continuity.compute_session_offsets(
+                                        rtp_pkt.header.sequence_number,
+                                        rtp_pkt.header.timestamp,
+                                        960,
+                                    )
+                                });
+                                rtp_pkt.header.sequence_number =
+                                    rtp_pkt.header.sequence_number.wrapping_add(seq_off);
+                                rtp_pkt.header.timestamp =
+                                    rtp_pkt.header.timestamp.wrapping_add(ts_off);
+                                state_inner.audio_continuity.record_out(
                                     rtp_pkt.header.sequence_number,
                                     rtp_pkt.header.timestamp,
-                                    960,
-                                )
-                            });
-                            rtp_pkt.header.sequence_number =
-                                rtp_pkt.header.sequence_number.wrapping_add(seq_off);
-                            rtp_pkt.header.timestamp =
-                                rtp_pkt.header.timestamp.wrapping_add(ts_off);
-                            state_inner.audio_continuity.record_out(
-                                rtp_pkt.header.sequence_number,
-                                rtp_pkt.header.timestamp,
-                            );
+                                );
 
-                            state_inner.audio_packets.fetch_add(1, Ordering::Relaxed);
-                            if let Err(e) = out_track.write_rtp(&rtp_pkt).await {
-                                error!("Error writing audio RTP: {}", e);
-                                break;
+                                state_inner.audio_packets.fetch_add(1, Ordering::Relaxed);
+                                if let Err(e) = out_track.write_rtp(&rtp_pkt).await {
+                                    error!("Error writing audio RTP: {}", e);
+                                    break;
+                                }
                             }
-                        }
-                        info!("OBS audio track ended");
-                    });
-                }
-            })
-        }));
+                            info!("OBS audio track ended");
+                        });
+                    }
+                })
+            },
+        ));
     }
 
     let offer = RTCSessionDescription::offer(offer_sdp)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid SDP offer: {}", e)))?;
 
-    pc.set_remote_description(offer)
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("set_remote_description failed: {}", e)))?;
+    pc.set_remote_description(offer).await.map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("set_remote_description failed: {}", e),
+        )
+    })?;
 
     let mut gather_complete = pc.gathering_complete_promise().await;
 
@@ -614,10 +627,7 @@ async fn handle_whip(
         .into_response())
 }
 
-async fn delete_whip(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> StatusCode {
+async fn delete_whip(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> StatusCode {
     let mut guard = state.active_whip.write().await;
     if guard.as_ref().map(|w| w.id == id).unwrap_or(false) {
         if let Some(whip) = guard.take() {
@@ -672,7 +682,11 @@ async fn handle_whep(
             let mut rtcp_buf = vec![0u8; 1500];
             while let Ok((pkts, _)) = video_sender.read(&mut rtcp_buf).await {
                 for pkt in pkts {
-                    if pkt.as_any().downcast_ref::<PictureLossIndication>().is_some() {
+                    if pkt
+                        .as_any()
+                        .downcast_ref::<PictureLossIndication>()
+                        .is_some()
+                    {
                         request_keyframe(&state_rtcp).await;
                     }
                 }
@@ -726,13 +740,16 @@ async fn handle_whep(
     let offer = RTCSessionDescription::offer(offer_sdp)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid SDP offer: {}", e)))?;
 
-    pc.set_remote_description(offer)
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("set_remote_description failed: {}", e)))?;
+    pc.set_remote_description(offer).await.map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("set_remote_description failed: {}", e),
+        )
+    })?;
 
     // Ensure all transceivers sending to viewer are marked SendOnly
     for t in pc.get_transceivers().await {
-        let _ = t.set_direction(RTCRtpTransceiverDirection::Sendonly);
+        t.set_direction(RTCRtpTransceiverDirection::Sendonly).await;
     }
 
     let mut gather_complete = pc.gathering_complete_promise().await;
@@ -762,7 +779,10 @@ async fn handle_whep(
     }
 
     state.viewers.lock().await.insert(viewer_id.clone(), pc);
-    info!("Viewer [{}] connected via WHEP (Host: {})", viewer_id, host_header);
+    info!(
+        "Viewer [{}] connected via WHEP (Host: {})",
+        viewer_id, host_header
+    );
 
     let location = format!("/whep/{}", viewer_id);
     Ok((
@@ -792,10 +812,7 @@ fn inject_android_emulator_candidates(sdp: &str) -> String {
     out
 }
 
-async fn delete_whep(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> StatusCode {
+async fn delete_whep(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> StatusCode {
     if let Some(pc) = state.viewers.lock().await.remove(&id) {
         info!("Viewer [{}] disconnected via DELETE", id);
         let _ = pc.close().await;
@@ -880,4 +897,31 @@ connect();
         name = state.server_name
     );
     Html(html)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rtp_continuity_across_restarts() {
+        let cont = RtpContinuity::new();
+        // First OBS session starts at seq=100, ts=90000
+        let (seq_off1, ts_off1) = cont.compute_session_offsets(100, 90_000, 3_000);
+        assert_eq!((seq_off1, ts_off1), (0, 0));
+        cont.record_out(150, 240_000);
+
+        // Second OBS session restarts with lower random seq=10, ts=5000
+        let (seq_off2, ts_off2) = cont.compute_session_offsets(10, 5_000, 3_000);
+        assert_eq!(10u16.wrapping_add(seq_off2), 151);
+        assert_eq!(5_000u32.wrapping_add(ts_off2), 243_000);
+    }
+
+    #[test]
+    fn test_emulator_candidate_injection() {
+        let sample_sdp = "v=0\r\na=candidate:1 1 udp 2130706431 127.0.0.1 60405 typ host\r\n";
+        let out = inject_android_emulator_candidates(sample_sdp);
+        assert!(out.contains(" 127.0.0.1 60405 "));
+        assert!(out.contains(" 10.0.2.2 60405 "));
+    }
 }
